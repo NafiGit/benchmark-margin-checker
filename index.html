@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Benchmark margin checker</title>
+<style>
+  :root { --bg:#0f0e0c; --panel:#1a1814; --line:#3a3326; --gold:#d9a94a; --text:#ece6d8; --dim:#a89f8c; --bad:#e8806a; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.5 system-ui,sans-serif; }
+  main { max-width:760px; margin:0 auto; padding:24px 16px; }
+  h1 { color:var(--gold); margin:0 0 4px; font-size:1.6rem; }
+  p { color:var(--dim); margin:4px 0 16px; }
+  button { background:transparent; color:var(--gold); border:1px solid var(--gold); border-radius:6px; padding:8px 14px; margin:0 8px 8px 0; cursor:pointer; font:inherit; }
+  button:hover, button:focus-visible { background:var(--gold); color:var(--bg); }
+  .models { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:16px; }
+  fieldset, section { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:14px; margin:0; min-width:0; }
+  legend { color:var(--gold); padding:0 6px; }
+  label { display:block; color:var(--dim); font-size:.85rem; margin-bottom:8px; }
+  input { display:block; width:100%; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:7px 9px; font:inherit; }
+  input:focus { outline:2px solid var(--gold); }
+  .n { max-width:260px; margin:16px 0; }
+  #verdict { color:var(--gold); font-weight:600; margin-bottom:10px; }
+  #verdict.error { color:var(--bad); }
+  dl { display:grid; grid-template-columns:minmax(0,2fr) minmax(0,3fr); gap:4px 16px; margin:0; }
+  dt { color:var(--dim); }
+  dd { margin:0; overflow-wrap:anywhere; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Benchmark margin checker</h1>
+  <p>Is the win bigger than sampling noise, and what does it cost in gigabytes?</p>
+  <button type="button" data-preset="default">Preset: k=8</button>
+  <button type="button" data-preset="drop-in">Preset: drop-in (k=1)</button>
+  <p>Preset numbers are published table values, not a local run.</p>
+  <form id="form" onsubmit="return false">
+    <div class="models">
+      <fieldset>
+        <legend>Model A</legend>
+        <label>Name<input id="name_a" type="text"></label>
+        <label>Score (0 to 100)<input id="score_a" type="number" step="any"></label>
+        <label>Size (GB)<input id="size_a" type="number" step="any"></label>
+        <label>Tokens per second (0 = unknown)<input id="toks_a" type="number" step="any"></label>
+      </fieldset>
+      <fieldset>
+        <legend>Model B</legend>
+        <label>Name<input id="name_b" type="text"></label>
+        <label>Score (0 to 100)<input id="score_b" type="number" step="any"></label>
+        <label>Size (GB)<input id="size_b" type="number" step="any"></label>
+        <label>Tokens per second (0 = unknown)<input id="toks_b" type="number" step="any"></label>
+      </fieldset>
+    </div>
+    <label class="n">Questions per exam (n)<input id="n" type="number" step="1"></label>
+  </form>
+  <section aria-live="polite">
+    <div id="verdict"></div>
+    <dl id="results"></dl>
+  </section>
+</main>
+<script>
+const PRESETS = {
+  "default": { name_a:"Marlin-4B (k=8, BF16 score)", score_a:66.0, size_a:2.6, toks_a:114.9,
+               name_b:"Devstral Small 2 24B", score_b:65.1, size_b:14.3, toks_b:0, n:198 },
+  "drop-in": { name_a:"Marlin-4B (k=1 drop-in)", score_a:64.8, size_a:2.6, toks_a:0,
+               name_b:"Devstral Small 2 24B", score_b:65.1, size_b:14.3, toks_b:0, n:198 }
+};
+const $ = id => document.getElementById(id);
+
+function num(id, label, ok, rule) {
+  const raw = $(id).value.trim();
+  const value = raw === "" ? NaN : Number(raw);
+  if (!Number.isFinite(value) || !ok(value)) throw new Error(label + " " + rule);
+  return value;
+}
+
+// An empty tok/s box means unknown. A box holding unparseable text is an error.
+function toks(id, label) {
+  const el = $(id);
+  if (el.value === "" && !(el.validity && el.validity.badInput)) return 0;
+  return num(id, label, v => v >= 0, "must be 0 (unknown) or positive");
+}
+
+function compute() {
+  const score = v => v >= 0 && v <= 100, size = v => v > 0;
+  const sa = num("score_a", "Score A", score, "must be between 0 and 100");
+  const sb = num("score_b", "Score B", score, "must be between 0 and 100");
+  const za = num("size_a", "Size A", size, "must be greater than 0 GB");
+  const zb = num("size_b", "Size B", size, "must be greater than 0 GB");
+  const ta = toks("toks_a", "Tok/s A");
+  toks("toks_b", "Tok/s B");
+  const n = num("n", "n", v => v > 0 && Number.isInteger(v), "must be a whole number greater than 0");
+
+  const diff = sa - sb;
+  const p = sa / 100;
+  const half = 1.96 * Math.sqrt(p * (1 - p) / n) * 100;
+  const verdict = Math.abs(diff) <= half
+    ? "WITHIN NOISE: the margin fits inside the 95% CI half-width."
+    : "OUTSIDE NOISE: " + (diff > 0 ? "A" : "B") + " leads by more than the 95% CI half-width.";
+  const rows = [
+    ["Model A", $("name_a").value],
+    ["Model B", $("name_b").value],
+    ["Margin (A - B)", (diff >= 0 ? "+" : "") + diff.toFixed(2) + " points"],
+    ["95% CI half-width (A)", "+/- " + half.toFixed(2) + " points (n=" + n + ")"],
+    ["Score per GB, A", (sa / za).toFixed(2)],
+    ["Score per GB, B", (sb / zb).toFixed(2)],
+    ["Size ratio (B / A)", (zb / za).toFixed(2) + "x"],
+    ["Implied bandwidth, A", ta > 0
+      ? (za * ta).toFixed(1) + " GB/s (upper-bound style estimate, assumes full weights read per token)"
+      : "unknown (no tok/s given)"]
+  ];
+  return { verdict, rows };
+}
+
+function render() {
+  let out, failed = false;
+  try { out = compute(); }
+  catch (error) { out = { verdict: "Error: " + error.message, rows: [] }; failed = true; }
+  $("verdict").textContent = out.verdict;
+  $("verdict").className = failed ? "error" : "";
+  $("results").replaceChildren(...out.rows.flatMap(([key, value]) => {
+    const dt = document.createElement("dt"), dd = document.createElement("dd");
+    dt.textContent = key;
+    dd.textContent = value;
+    return [dt, dd];
+  }));
+}
+
+function load(name) {
+  for (const [id, value] of Object.entries(PRESETS[name])) $(id).value = String(value);
+  render();
+}
+
+document.querySelectorAll("[data-preset]").forEach(b => b.addEventListener("click", () => load(b.dataset.preset)));
+$("form").addEventListener("input", render);
+const start = new URLSearchParams(location.search).get("preset");
+load(PRESETS[start] ? start : "default");
+</script>
+</body>
+</html>
